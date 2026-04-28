@@ -31,6 +31,19 @@ def test_config_exports():
         assert getattr(config, name) > 0
 
 
+def test_normal_reconstruction_below_threshold(trained_model):
+    import torch
+    model, threshold = trained_model
+    rng = np.random.default_rng(2)
+    windows = [rng.normal(0, 0.5, 64) for _ in range(20)]
+    mses = []
+    with torch.no_grad():
+        for w in windows:
+            pred = model(torch.FloatTensor(w).unsqueeze(0)).numpy()
+            mses.append(float(np.mean((w - pred) ** 2)))
+    assert np.mean(mses) < threshold
+
+
 def test_autoencoder_forward_shape():
     window_size = 64
     batch = 8

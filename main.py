@@ -40,7 +40,7 @@ if __name__ == "__main__":
     # ==========================================
     print("Preparing data and training PyTorch Autoencoder...")
 
-    X_train_np = np.vstack([get_windows(w)[0] for w in train_waveforms])
+    X_train_np = np.vstack([get_windows(w, step=1)[0] for w in train_waveforms])
     X_train_tensor = torch.FloatTensor(X_train_np).to(device)
     dataset = TensorDataset(X_train_tensor, X_train_tensor)
     dataloader = DataLoader(dataset, batch_size=32, shuffle=True)
@@ -77,7 +77,7 @@ if __name__ == "__main__":
     fig.suptitle("PyTorch Autoencoder & Matrix Profile Anomaly Detection", fontsize=16)
 
     for col, (test_name, test_data) in enumerate(test_waveforms.items()):
-        X_test_np = get_windows(test_data)[0]
+        X_test_np = get_windows(test_data, step=1)[0]
         X_test_tensor = torch.FloatTensor(X_test_np).to(device)
 
         with torch.no_grad():
