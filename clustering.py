@@ -151,46 +151,54 @@ def low_freq_power_ratio(window, cutoff_fraction=0.15):
     return float(np.sum(psd[:cutoff]) / (np.sum(psd) + 1e-12))
 
 
-def extract_features(window, ae_model, dev):
-    """25-dim feature: [latent(12) | stats(10) | spectral(3)]"""
+def ae_latent_code(window, model):
+    """Run one forward pass; return (latent (12,), ae_mse scalar)."""
+    dev = next(model.parameters()).device
     t = torch.FloatTensor(window).unsqueeze(0).to(dev)
     with torch.no_grad():
-        latent = ae_model.encoder(t).cpu().numpy().flatten()      # (12,)
-        recon  = ae_model.decoder(ae_model.encoder(t)).cpu().numpy().flatten()
+        latent = model.encoder(t).cpu().numpy().flatten()
+        recon  = model.decoder(model.encoder(t)).cpu().numpy().flatten()
     ae_mse = float(np.mean((window - recon) ** 2))
+    return latent, ae_mse
 
+
+def statistical_features(window, ae_mse) -> np.ndarray:
+    """10-dim statistical feature vector."""
     half = len(window) // 2
     slope = float(np.polyfit(np.arange(len(window)), window, 1)[0])
-    # local_var_ratio: variance of 2nd half vs 1st half — large for ramp, ~0 for dead
     var_first  = float(np.var(window[:half]) + 1e-12)
     var_second = float(np.var(window[half:]) + 1e-12)
     local_var_ratio = float(np.log(var_second / var_first))
-    # abs_mean: near zero only for dead_channel, nonzero for ramp/jump/noise
     abs_mean = float(np.mean(np.abs(window)))
-    # near_zero_frac: fraction of samples with |x| < 0.15 — high for dead channel
     near_zero_frac = float(np.mean(np.abs(window) < 0.15))
-
-    stats = np.array([
+    return np.array([
         float(np.mean(window)),
         float(np.std(window)),
         float(kurtosis(window)),
         float(skew(window)),
-        float(np.ptp(window)),     # peak-to-peak
+        float(np.ptp(window)),
         slope,
         local_var_ratio,
         abs_mean,
         near_zero_frac,
-        float(np.log(ae_mse + 1e-8)),  # log-AE-MSE: captures how "abnormal" the shape is
+        float(np.log(ae_mse + 1e-8)),
     ])
 
+
+def spectral_features(window) -> np.ndarray:
+    """3-dim spectral feature vector: [lf_ratio, dom_freq, spectral_entropy]"""
     freqs, psd = welch(window, nperseg=len(window))
     lf_ratio = low_freq_power_ratio(window)
     dom_freq = float(freqs[np.argmax(psd)])
     spectral_entropy = float(-np.sum((psd / (psd.sum() + 1e-12)) *
                                       np.log(psd / (psd.sum() + 1e-12) + 1e-12)))
-    spectral = np.array([lf_ratio, dom_freq, spectral_entropy])
+    return np.array([lf_ratio, dom_freq, spectral_entropy])
 
-    return np.concatenate([latent, stats, spectral])   # (25,)
+
+def extract_features(window, model) -> np.ndarray:
+    """25-dim feature: [latent(12) | stats(10) | spectral(3)]"""
+    latent, ae_mse = ae_latent_code(window, model)
+    return np.concatenate([latent, statistical_features(window, ae_mse), spectral_features(window)])
 
 
 def cluster_purity(true_labels, pred_labels):
@@ -248,7 +256,7 @@ if __name__ == "__main__":
         mask = windows_in_region(starts, WINDOW, r_start, r_end)
         anomalous_windows = windows[mask]
         for w in anomalous_windows:
-            feat = extract_features(w, model, device)
+            feat = extract_features(w, model)
             all_features.append(feat)
             all_true_labels.append(LABEL_TO_INT[atype])
             all_windows_raw.append(w)
