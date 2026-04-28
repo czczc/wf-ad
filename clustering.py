@@ -215,99 +215,23 @@ def cluster_purity(true_labels, pred_labels):
     return correct / total if total > 0 else 0.0
 
 
-if __name__ == "__main__":
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+LABEL_TO_INT = {name: i for i, name in enumerate(ANOMALY_TYPES)}
 
-    # ─────────────────────────────────────────────
-    # 1. GENERATE DATA
-    # ─────────────────────────────────────────────
-    print("Generating waveforms …")
+
+def generate_data():
+    """Generate normal waveforms and labelled anomaly waveforms."""
     normal_waveforms = [make_normal() for _ in range(N_NORMAL)]
-
     anomaly_waveforms = []
     for atype, gen in GENERATORS.items():
         for _ in range(N_EACH):
             sig, region = gen()
             anomaly_waveforms.append((sig, region, atype))
+    return normal_waveforms, anomaly_waveforms
 
-    print(f"  {len(normal_waveforms)} normal waveforms")
-    print(f"  {len(anomaly_waveforms)} anomaly waveforms  ({N_EACH} × {len(ANOMALY_TYPES)} types)")
 
-    # ─────────────────────────────────────────────
-    # 2. TRAIN AUTOENCODER
-    # ─────────────────────────────────────────────
-    print("\nTraining autoencoder on normal waveforms …")
-    model, ae_threshold = train(normal_waveforms)
-    print(f"  AE threshold (mean + 3σ): {ae_threshold:.4f}")
-
-    # ─────────────────────────────────────────────
-    # 3. EXTRACT FEATURES
-    # ─────────────────────────────────────────────
-    print("\nExtracting features from anomalous windows …")
-
-    all_features = []
-    all_true_labels = []
-    all_windows_raw = []
-
-    LABEL_TO_INT = {name: i for i, name in enumerate(ANOMALY_TYPES)}
-
-    for sig, (r_start, r_end), atype in anomaly_waveforms:
-        windows, starts = get_windows(sig)
-        mask = windows_in_region(starts, WINDOW, r_start, r_end)
-        anomalous_windows = windows[mask]
-        for w in anomalous_windows:
-            feat = extract_features(w, model)
-            all_features.append(feat)
-            all_true_labels.append(LABEL_TO_INT[atype])
-            all_windows_raw.append(w)
-
-    all_features = np.array(all_features)
-    all_true_labels = np.array(all_true_labels)
-    print(f"  Total anomalous windows: {len(all_features)}")
-    for i, name in enumerate(ANOMALY_TYPES):
-        print(f"    {name}: {(all_true_labels == i).sum()}")
-
-    # ─────────────────────────────────────────────
-    # 4. CLUSTERING
-    # ─────────────────────────────────────────────
-    scaler = StandardScaler()
-    X_scaled = scaler.fit_transform(all_features)
-
-    pca = PCA(n_components=2, random_state=42)
-    X_2d = pca.fit_transform(X_scaled)
-
-    km = KMeans(n_clusters=len(ANOMALY_TYPES), random_state=42, n_init=20)
-    km_labels = km.fit_predict(X_scaled)
-
-    nn_model = NearestNeighbors(n_neighbors=5)
-    nn_model.fit(X_scaled)
-    nn_dists, _ = nn_model.kneighbors(X_scaled)
-    eps_guess = float(np.percentile(nn_dists[:, -1], 50))
-    print(f"\nDBSCAN auto eps (50th pct of 5-NN dist): {eps_guess:.3f}")
-
-    db = DBSCAN(eps=eps_guess, min_samples=5)
-    db_labels = db.fit_predict(X_scaled)
+def visualise(X_2d, km_labels, db_labels, true_labels, raw_windows):
+    """Render PCA scatter plots and per-cluster example waveforms; save clustering_results.png."""
     n_db_clusters = len(set(db_labels) - {-1})
-    n_db_noise = (db_labels == -1).sum()
-    print(f"DBSCAN: {n_db_clusters} clusters, {n_db_noise} noise points")
-
-    km_purity = cluster_purity(all_true_labels, km_labels)
-    db_purity = cluster_purity(all_true_labels, db_labels)
-    km_ari = adjusted_rand_score(all_true_labels, km_labels)
-    db_ari = adjusted_rand_score(all_true_labels[db_labels != -1], db_labels[db_labels != -1])
-    km_nmi = normalized_mutual_info_score(all_true_labels, km_labels)
-    db_nmi = normalized_mutual_info_score(all_true_labels[db_labels != -1],
-                                           db_labels[db_labels != -1])
-
-    print(f"\n{'Metric':<25} {'KMeans':>10} {'DBSCAN':>10}")
-    print("-" * 47)
-    print(f"{'Purity':<25} {km_purity:>10.3f} {db_purity:>10.3f}")
-    print(f"{'Adjusted Rand Index':<25} {km_ari:>10.3f} {db_ari:>10.3f}")
-    print(f"{'NMI':<25} {km_nmi:>10.3f} {db_nmi:>10.3f}")
-
-    # ─────────────────────────────────────────────
-    # 5. VISUALISATION
-    # ─────────────────────────────────────────────
     CMAP_TRUE = plt.colormaps["tab10"].resampled(len(ANOMALY_TYPES))
     CMAP_KM   = plt.colormaps["Set1"].resampled(len(ANOMALY_TYPES))
     CMAP_DB   = plt.colormaps["tab20"].resampled(n_db_clusters + 1)
@@ -317,9 +241,9 @@ if __name__ == "__main__":
     gs = gridspec.GridSpec(3, 3, figure=fig, hspace=0.45, wspace=0.35)
 
     for col, (labels, cmap, title) in enumerate([
-        (all_true_labels,  CMAP_TRUE, "Ground Truth"),
-        (km_labels,        CMAP_KM,   "KMeans"),
-        (db_labels,        CMAP_DB,   "DBSCAN  (−1 = noise)"),
+        (true_labels, CMAP_TRUE, "Ground Truth"),
+        (km_labels,   CMAP_KM,   "KMeans"),
+        (db_labels,   CMAP_DB,   "DBSCAN  (−1 = noise)"),
     ]):
         ax = fig.add_subplot(gs[0, col])
         unique = sorted(set(labels))
@@ -342,7 +266,7 @@ if __name__ == "__main__":
             continue
         sample_idx = np.random.choice(idx, size=min(6, len(idx)), replace=False)
         for si in sample_idx:
-            ax.plot(all_windows_raw[si], alpha=0.5, linewidth=0.8)
+            ax.plot(raw_windows[si], alpha=0.5, linewidth=0.8)
         ax.set_title(f"KMeans cluster {cluster_id} — example windows", fontsize=10)
         ax.set_xlabel("Sample"); ax.set_ylabel("Amplitude")
 
@@ -354,13 +278,100 @@ if __name__ == "__main__":
             continue
         sample_idx = np.random.choice(idx, size=min(6, len(idx)), replace=False)
         for si in sample_idx:
-            ax.plot(all_windows_raw[si], alpha=0.5, linewidth=0.8)
+            ax.plot(raw_windows[si], alpha=0.5, linewidth=0.8)
         ax.set_title(f"KMeans cluster {cluster_id} — example windows", fontsize=10)
         ax.set_xlabel("Sample"); ax.set_ylabel("Amplitude")
 
     plt.savefig("clustering_results.png", dpi=150, bbox_inches="tight")
     print("\nFigure saved → clustering_results.png")
-    plt.show()
+    plt.close(fig)
+
+
+def run_clustering(features):
+    """Scale features, run KMeans + DBSCAN, compute PCA projection.
+
+    Returns (km_labels, db_labels, X_2d).
+    """
+    X_scaled = StandardScaler().fit_transform(features)
+    X_2d = PCA(n_components=2, random_state=42).fit_transform(X_scaled)
+    km_labels = KMeans(n_clusters=len(ANOMALY_TYPES), random_state=42, n_init=20).fit_predict(X_scaled)
+    nn_model = NearestNeighbors(n_neighbors=5)
+    nn_model.fit(X_scaled)
+    nn_dists, _ = nn_model.kneighbors(X_scaled)
+    eps_guess = float(np.percentile(nn_dists[:, -1], 50))
+    db_labels = DBSCAN(eps=eps_guess, min_samples=5).fit_predict(X_scaled)
+    return km_labels, db_labels, X_2d
+
+
+def extract_all_features(anomaly_waveforms, model):
+    """Extract feature vectors from all anomalous windows.
+
+    Returns (features, true_labels, raw_windows).
+    """
+    all_features, all_true_labels, all_windows_raw = [], [], []
+    for sig, (r_start, r_end), atype in anomaly_waveforms:
+        windows, starts = get_windows(sig)
+        mask = windows_in_region(starts, WINDOW, r_start, r_end)
+        for w in windows[mask]:
+            all_features.append(extract_features(w, model))
+            all_true_labels.append(LABEL_TO_INT[atype])
+            all_windows_raw.append(w)
+    return np.array(all_features), np.array(all_true_labels), all_windows_raw
+
+
+if __name__ == "__main__":
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    # ─────────────────────────────────────────────
+    # 1. GENERATE DATA
+    # ─────────────────────────────────────────────
+    print("Generating waveforms …")
+    normal_waveforms, anomaly_waveforms = generate_data()
+    print(f"  {len(normal_waveforms)} normal waveforms")
+    print(f"  {len(anomaly_waveforms)} anomaly waveforms  ({N_EACH} × {len(ANOMALY_TYPES)} types)")
+
+    # ─────────────────────────────────────────────
+    # 2. TRAIN AUTOENCODER
+    # ─────────────────────────────────────────────
+    print("\nTraining autoencoder on normal waveforms …")
+    model, ae_threshold = train(normal_waveforms)
+    print(f"  AE threshold (mean + 3σ): {ae_threshold:.4f}")
+
+    # ─────────────────────────────────────────────
+    # 3. EXTRACT FEATURES
+    # ─────────────────────────────────────────────
+    print("\nExtracting features from anomalous windows …")
+    all_features, all_true_labels, all_windows_raw = extract_all_features(anomaly_waveforms, model)
+    print(f"  Total anomalous windows: {len(all_features)}")
+    for i, name in enumerate(ANOMALY_TYPES):
+        print(f"    {name}: {(all_true_labels == i).sum()}")
+
+    # ─────────────────────────────────────────────
+    # 4. CLUSTERING
+    # ─────────────────────────────────────────────
+    km_labels, db_labels, X_2d = run_clustering(all_features)
+    n_db_clusters = len(set(db_labels) - {-1})
+    n_db_noise = (db_labels == -1).sum()
+    print(f"\nDBSCAN: {n_db_clusters} clusters, {n_db_noise} noise points")
+
+    km_purity = cluster_purity(all_true_labels, km_labels)
+    db_purity = cluster_purity(all_true_labels, db_labels)
+    km_ari = adjusted_rand_score(all_true_labels, km_labels)
+    db_ari = adjusted_rand_score(all_true_labels[db_labels != -1], db_labels[db_labels != -1])
+    km_nmi = normalized_mutual_info_score(all_true_labels, km_labels)
+    db_nmi = normalized_mutual_info_score(all_true_labels[db_labels != -1],
+                                           db_labels[db_labels != -1])
+
+    print(f"\n{'Metric':<25} {'KMeans':>10} {'DBSCAN':>10}")
+    print("-" * 47)
+    print(f"{'Purity':<25} {km_purity:>10.3f} {db_purity:>10.3f}")
+    print(f"{'Adjusted Rand Index':<25} {km_ari:>10.3f} {db_ari:>10.3f}")
+    print(f"{'NMI':<25} {km_nmi:>10.3f} {db_nmi:>10.3f}")
+
+    # ─────────────────────────────────────────────
+    # 5. VISUALISATION
+    # ─────────────────────────────────────────────
+    visualise(X_2d, km_labels, db_labels, all_true_labels, all_windows_raw)
 
     # ─────────────────────────────────────────────
     # 6. CLUSTER COMPOSITION TABLE
