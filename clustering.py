@@ -15,9 +15,6 @@ import matplotlib.pyplot as plt
 import matplotlib.gridspec as gridspec
 
 import torch
-import torch.nn as nn
-import torch.optim as optim
-from torch.utils.data import DataLoader, TensorDataset
 
 from scipy.signal import welch
 from scipy.stats import kurtosis, skew
@@ -26,18 +23,14 @@ from sklearn.preprocessing import StandardScaler
 from sklearn.cluster import DBSCAN, KMeans
 from sklearn.decomposition import PCA
 from sklearn.metrics import adjusted_rand_score, normalized_mutual_info_score
+from sklearn.neighbors import NearestNeighbors
+
+from config import WINDOW, LATENT_DIM, N, N_NORMAL, STEP
+from autoencoder import WaveformAutoencoder, get_windows, train
 
 np.random.seed(42)
 torch.manual_seed(42)
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-# ─────────────────────────────────────────────
-# CONFIG
-# ─────────────────────────────────────────────
-N = 2000          # samples per waveform
-WINDOW = 64       # sliding window size
-STEP = 16         # hop between windows (controls how many windows we extract)
-N_NORMAL = 8      # number of normal training waveforms
 N_EACH = 12       # number of waveform instances per anomaly type
 
 ANOMALY_TYPES = [
@@ -48,6 +41,7 @@ ANOMALY_TYPES = [
     "oscillation_burst",
     "ramp_drift",
 ]
+
 
 # ─────────────────────────────────────────────
 # 1. DATA GENERATION
@@ -136,29 +130,10 @@ GENERATORS = {
     "ramp_drift": make_ramp_drift,
 }
 
-print("Generating waveforms …")
-normal_waveforms = [make_normal() for _ in range(N_NORMAL)]
-
-# Each entry: (waveform, anomaly_region, label_str)
-anomaly_waveforms = []
-for atype, gen in GENERATORS.items():
-    for _ in range(N_EACH):
-        sig, region = gen()
-        anomaly_waveforms.append((sig, region, atype))
-
-print(f"  {len(normal_waveforms)} normal waveforms")
-print(f"  {len(anomaly_waveforms)} anomaly waveforms  ({N_EACH} × {len(ANOMALY_TYPES)} types)")
-
 
 # ─────────────────────────────────────────────
 # 2. SLIDING WINDOW HELPERS
 # ─────────────────────────────────────────────
-
-def get_windows(series, w=WINDOW, step=STEP):
-    """Return (windows, start_indices)."""
-    starts = np.arange(0, len(series) - w + 1, step)
-    return np.array([series[s:s + w] for s in starts]), starts
-
 
 def windows_in_region(starts, w, region_start, region_end):
     """Bool mask: True if window overlaps with the anomaly region."""
@@ -167,57 +142,7 @@ def windows_in_region(starts, w, region_start, region_end):
 
 
 # ─────────────────────────────────────────────
-# 3. AUTOENCODER
-# ─────────────────────────────────────────────
-
-class WaveformAutoencoder(nn.Module):
-    def __init__(self, window_size, latent_dim=12):
-        super().__init__()
-        self.encoder = nn.Sequential(
-            nn.Linear(window_size, 64), nn.ReLU(),
-            nn.Linear(64, 32),          nn.ReLU(),
-            nn.Linear(32, latent_dim),
-        )
-        self.decoder = nn.Sequential(
-            nn.Linear(latent_dim, 32), nn.ReLU(),
-            nn.Linear(32, 64),          nn.ReLU(),
-            nn.Linear(64, window_size),
-        )
-
-    def forward(self, x):
-        return self.decoder(self.encoder(x))
-
-
-print("\nTraining autoencoder on normal waveforms …")
-X_train_np = np.vstack([get_windows(w)[0] for w in normal_waveforms])
-X_train_t = torch.FloatTensor(X_train_np).to(device)
-loader = DataLoader(TensorDataset(X_train_t, X_train_t), batch_size=64, shuffle=True)
-
-LATENT_DIM = 12
-model = WaveformAutoencoder(WINDOW, LATENT_DIM).to(device)
-optimizer = optim.Adam(model.parameters(), lr=1e-3)
-criterion = nn.MSELoss()
-
-for epoch in range(40):
-    model.train()
-    for bx, by in loader:
-        optimizer.zero_grad()
-        loss = criterion(model(bx), by)
-        loss.backward()
-        optimizer.step()
-
-# Baseline reconstruction error on training data
-model.eval()
-with torch.no_grad():
-    train_pred = model(X_train_t).cpu().numpy()
-train_mse = np.mean((X_train_np - train_pred) ** 2, axis=1)
-mse_mean, mse_std = train_mse.mean(), train_mse.std()
-ae_threshold = mse_mean + 3 * mse_std
-print(f"  AE threshold (mean + 3σ): {ae_threshold:.4f}")
-
-
-# ─────────────────────────────────────────────
-# 4. FEATURE EXTRACTION
+# 3. FEATURE EXTRACTION
 # ─────────────────────────────────────────────
 
 def low_freq_power_ratio(window, cutoff_fraction=0.15):
@@ -268,61 +193,6 @@ def extract_features(window, ae_model, dev):
     return np.concatenate([latent, stats, spectral])   # (25,)
 
 
-print("\nExtracting features from anomalous windows …")
-
-all_features = []
-all_true_labels = []
-all_windows_raw = []
-
-LABEL_TO_INT = {name: i for i, name in enumerate(ANOMALY_TYPES)}
-
-for sig, (r_start, r_end), atype in anomaly_waveforms:
-    windows, starts = get_windows(sig)
-    mask = windows_in_region(starts, WINDOW, r_start, r_end)
-    anomalous_windows = windows[mask]
-    for w in anomalous_windows:
-        feat = extract_features(w, model, device)
-        all_features.append(feat)
-        all_true_labels.append(LABEL_TO_INT[atype])
-        all_windows_raw.append(w)
-
-all_features = np.array(all_features)
-all_true_labels = np.array(all_true_labels)
-print(f"  Total anomalous windows: {len(all_features)}")
-for i, name in enumerate(ANOMALY_TYPES):
-    print(f"    {name}: {(all_true_labels == i).sum()}")
-
-
-# ─────────────────────────────────────────────
-# 5. CLUSTERING
-# ─────────────────────────────────────────────
-
-scaler = StandardScaler()
-X_scaled = scaler.fit_transform(all_features)
-
-pca = PCA(n_components=2, random_state=42)
-X_2d = pca.fit_transform(X_scaled)
-
-# --- KMeans ---
-km = KMeans(n_clusters=len(ANOMALY_TYPES), random_state=42, n_init=20)
-km_labels = km.fit_predict(X_scaled)
-
-# --- DBSCAN (tune eps from data spread) ---
-# Use the 5th-nearest-neighbour distance as a guide for eps
-from sklearn.neighbors import NearestNeighbors
-nn = NearestNeighbors(n_neighbors=5)
-nn.fit(X_scaled)
-nn_dists, _ = nn.kneighbors(X_scaled)
-eps_guess = float(np.percentile(nn_dists[:, -1], 50))
-print(f"\nDBSCAN auto eps (50th pct of 5-NN dist): {eps_guess:.3f}")
-
-db = DBSCAN(eps=eps_guess, min_samples=5)
-db_labels = db.fit_predict(X_scaled)
-n_db_clusters = len(set(db_labels) - {-1})
-n_db_noise = (db_labels == -1).sum()
-print(f"DBSCAN: {n_db_clusters} clusters, {n_db_noise} noise points")
-
-
 def cluster_purity(true_labels, pred_labels):
     """Fraction of points in the majority true-class within each predicted cluster."""
     from collections import Counter
@@ -337,103 +207,172 @@ def cluster_purity(true_labels, pred_labels):
     return correct / total if total > 0 else 0.0
 
 
-km_purity = cluster_purity(all_true_labels, km_labels)
-db_purity = cluster_purity(all_true_labels, db_labels)
-km_ari = adjusted_rand_score(all_true_labels, km_labels)
-db_ari = adjusted_rand_score(all_true_labels[db_labels != -1], db_labels[db_labels != -1])
-km_nmi = normalized_mutual_info_score(all_true_labels, km_labels)
-db_nmi = normalized_mutual_info_score(all_true_labels[db_labels != -1],
-                                       db_labels[db_labels != -1])
+if __name__ == "__main__":
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-print(f"\n{'Metric':<25} {'KMeans':>10} {'DBSCAN':>10}")
-print("-" * 47)
-print(f"{'Purity':<25} {km_purity:>10.3f} {db_purity:>10.3f}")
-print(f"{'Adjusted Rand Index':<25} {km_ari:>10.3f} {db_ari:>10.3f}")
-print(f"{'NMI':<25} {km_nmi:>10.3f} {db_nmi:>10.3f}")
+    # ─────────────────────────────────────────────
+    # 1. GENERATE DATA
+    # ─────────────────────────────────────────────
+    print("Generating waveforms …")
+    normal_waveforms = [make_normal() for _ in range(N_NORMAL)]
 
+    anomaly_waveforms = []
+    for atype, gen in GENERATORS.items():
+        for _ in range(N_EACH):
+            sig, region = gen()
+            anomaly_waveforms.append((sig, region, atype))
 
-# ─────────────────────────────────────────────
-# 6. VISUALISATION
-# ─────────────────────────────────────────────
+    print(f"  {len(normal_waveforms)} normal waveforms")
+    print(f"  {len(anomaly_waveforms)} anomaly waveforms  ({N_EACH} × {len(ANOMALY_TYPES)} types)")
 
-CMAP_TRUE = plt.colormaps["tab10"].resampled(len(ANOMALY_TYPES))
-CMAP_KM   = plt.colormaps["Set1"].resampled(len(ANOMALY_TYPES))
-CMAP_DB   = plt.colormaps["tab20"].resampled(n_db_clusters + 1)
+    # ─────────────────────────────────────────────
+    # 2. TRAIN AUTOENCODER
+    # ─────────────────────────────────────────────
+    print("\nTraining autoencoder on normal waveforms …")
+    model, ae_threshold = train(normal_waveforms)
+    print(f"  AE threshold (mean + 3σ): {ae_threshold:.4f}")
 
-fig = plt.figure(figsize=(20, 18))
-fig.suptitle("Waveform Anomaly Clustering", fontsize=16, fontweight="bold")
-gs = gridspec.GridSpec(3, 3, figure=fig, hspace=0.45, wspace=0.35)
+    # ─────────────────────────────────────────────
+    # 3. EXTRACT FEATURES
+    # ─────────────────────────────────────────────
+    print("\nExtracting features from anomalous windows …")
 
-# ── Row 0: PCA scatter (ground truth | KMeans | DBSCAN) ──
-for col, (labels, cmap, title) in enumerate([
-    (all_true_labels,  CMAP_TRUE, "Ground Truth"),
-    (km_labels,        CMAP_KM,   "KMeans"),
-    (db_labels,        CMAP_DB,   "DBSCAN  (−1 = noise)"),
-]):
-    ax = fig.add_subplot(gs[0, col])
-    unique = sorted(set(labels))
-    for uid in unique:
-        mask = labels == uid
-        label = ANOMALY_TYPES[uid] if (col == 0 and uid >= 0) else str(uid)
-        c = "grey" if uid == -1 else cmap(uid % cmap.N)
-        ax.scatter(X_2d[mask, 0], X_2d[mask, 1], c=[c] * mask.sum(),
-                   s=18, alpha=0.7, label=label)
-    ax.set_title(title, fontsize=12)
-    ax.set_xlabel("PC 1"); ax.set_ylabel("PC 2")
-    if col == 0:
-        ax.legend(fontsize=7, loc="best", markerscale=1.5)
+    all_features = []
+    all_true_labels = []
+    all_windows_raw = []
 
-# ── Row 1: Per-cluster example waveforms (KMeans) ──
-for col, cluster_id in enumerate(range(min(3, len(ANOMALY_TYPES)))):
-    ax = fig.add_subplot(gs[1, col])
-    idx = np.where(km_labels == cluster_id)[0]
-    if len(idx) == 0:
-        ax.set_visible(False)
-        continue
-    sample_idx = np.random.choice(idx, size=min(6, len(idx)), replace=False)
-    for si in sample_idx:
-        ax.plot(all_windows_raw[si], alpha=0.5, linewidth=0.8)
-    ax.set_title(f"KMeans cluster {cluster_id} — example windows", fontsize=10)
-    ax.set_xlabel("Sample"); ax.set_ylabel("Amplitude")
+    LABEL_TO_INT = {name: i for i, name in enumerate(ANOMALY_TYPES)}
 
-# ── Row 2: Per-cluster example waveforms (KMeans, clusters 3-5) ──
-for col, cluster_id in enumerate(range(3, min(6, len(ANOMALY_TYPES)))):
-    ax = fig.add_subplot(gs[2, col])
-    idx = np.where(km_labels == cluster_id)[0]
-    if len(idx) == 0:
-        ax.set_visible(False)
-        continue
-    sample_idx = np.random.choice(idx, size=min(6, len(idx)), replace=False)
-    for si in sample_idx:
-        ax.plot(all_windows_raw[si], alpha=0.5, linewidth=0.8)
-    ax.set_title(f"KMeans cluster {cluster_id} — example windows", fontsize=10)
-    ax.set_xlabel("Sample"); ax.set_ylabel("Amplitude")
+    for sig, (r_start, r_end), atype in anomaly_waveforms:
+        windows, starts = get_windows(sig)
+        mask = windows_in_region(starts, WINDOW, r_start, r_end)
+        anomalous_windows = windows[mask]
+        for w in anomalous_windows:
+            feat = extract_features(w, model, device)
+            all_features.append(feat)
+            all_true_labels.append(LABEL_TO_INT[atype])
+            all_windows_raw.append(w)
 
-plt.savefig("clustering_results.png", dpi=150, bbox_inches="tight")
-print("\nFigure saved → clustering_results.png")
-plt.show()
+    all_features = np.array(all_features)
+    all_true_labels = np.array(all_true_labels)
+    print(f"  Total anomalous windows: {len(all_features)}")
+    for i, name in enumerate(ANOMALY_TYPES):
+        print(f"    {name}: {(all_true_labels == i).sum()}")
 
+    # ─────────────────────────────────────────────
+    # 4. CLUSTERING
+    # ─────────────────────────────────────────────
+    scaler = StandardScaler()
+    X_scaled = scaler.fit_transform(all_features)
 
-# ─────────────────────────────────────────────
-# 7. CLUSTER COMPOSITION TABLE
-# ─────────────────────────────────────────────
+    pca = PCA(n_components=2, random_state=42)
+    X_2d = pca.fit_transform(X_scaled)
 
-print("\n── KMeans cluster composition (rows=cluster, cols=true type) ──")
-header = f"{'Cluster':>8}" + "".join(f"{n[:10]:>14}" for n in ANOMALY_TYPES)
-print(header)
-for cl in sorted(set(km_labels)):
-    mask = km_labels == cl
-    row = f"{cl:>8}"
-    for i in range(len(ANOMALY_TYPES)):
-        row += f"{(all_true_labels[mask] == i).sum():>14}"
-    print(row)
+    km = KMeans(n_clusters=len(ANOMALY_TYPES), random_state=42, n_init=20)
+    km_labels = km.fit_predict(X_scaled)
 
-print("\n── DBSCAN cluster composition ──")
-header = f"{'Cluster':>8}" + "".join(f"{n[:10]:>14}" for n in ANOMALY_TYPES)
-print(header)
-for cl in sorted(set(db_labels)):
-    mask = db_labels == cl
-    row = f"{cl:>8}" if cl != -1 else f"{'noise':>8}"
-    for i in range(len(ANOMALY_TYPES)):
-        row += f"{(all_true_labels[mask] == i).sum():>14}"
-    print(row)
+    nn_model = NearestNeighbors(n_neighbors=5)
+    nn_model.fit(X_scaled)
+    nn_dists, _ = nn_model.kneighbors(X_scaled)
+    eps_guess = float(np.percentile(nn_dists[:, -1], 50))
+    print(f"\nDBSCAN auto eps (50th pct of 5-NN dist): {eps_guess:.3f}")
+
+    db = DBSCAN(eps=eps_guess, min_samples=5)
+    db_labels = db.fit_predict(X_scaled)
+    n_db_clusters = len(set(db_labels) - {-1})
+    n_db_noise = (db_labels == -1).sum()
+    print(f"DBSCAN: {n_db_clusters} clusters, {n_db_noise} noise points")
+
+    km_purity = cluster_purity(all_true_labels, km_labels)
+    db_purity = cluster_purity(all_true_labels, db_labels)
+    km_ari = adjusted_rand_score(all_true_labels, km_labels)
+    db_ari = adjusted_rand_score(all_true_labels[db_labels != -1], db_labels[db_labels != -1])
+    km_nmi = normalized_mutual_info_score(all_true_labels, km_labels)
+    db_nmi = normalized_mutual_info_score(all_true_labels[db_labels != -1],
+                                           db_labels[db_labels != -1])
+
+    print(f"\n{'Metric':<25} {'KMeans':>10} {'DBSCAN':>10}")
+    print("-" * 47)
+    print(f"{'Purity':<25} {km_purity:>10.3f} {db_purity:>10.3f}")
+    print(f"{'Adjusted Rand Index':<25} {km_ari:>10.3f} {db_ari:>10.3f}")
+    print(f"{'NMI':<25} {km_nmi:>10.3f} {db_nmi:>10.3f}")
+
+    # ─────────────────────────────────────────────
+    # 5. VISUALISATION
+    # ─────────────────────────────────────────────
+    CMAP_TRUE = plt.colormaps["tab10"].resampled(len(ANOMALY_TYPES))
+    CMAP_KM   = plt.colormaps["Set1"].resampled(len(ANOMALY_TYPES))
+    CMAP_DB   = plt.colormaps["tab20"].resampled(n_db_clusters + 1)
+
+    fig = plt.figure(figsize=(20, 18))
+    fig.suptitle("Waveform Anomaly Clustering", fontsize=16, fontweight="bold")
+    gs = gridspec.GridSpec(3, 3, figure=fig, hspace=0.45, wspace=0.35)
+
+    for col, (labels, cmap, title) in enumerate([
+        (all_true_labels,  CMAP_TRUE, "Ground Truth"),
+        (km_labels,        CMAP_KM,   "KMeans"),
+        (db_labels,        CMAP_DB,   "DBSCAN  (−1 = noise)"),
+    ]):
+        ax = fig.add_subplot(gs[0, col])
+        unique = sorted(set(labels))
+        for uid in unique:
+            mask = labels == uid
+            label = ANOMALY_TYPES[uid] if (col == 0 and uid >= 0) else str(uid)
+            c = "grey" if uid == -1 else cmap(uid % cmap.N)
+            ax.scatter(X_2d[mask, 0], X_2d[mask, 1], c=[c] * mask.sum(),
+                       s=18, alpha=0.7, label=label)
+        ax.set_title(title, fontsize=12)
+        ax.set_xlabel("PC 1"); ax.set_ylabel("PC 2")
+        if col == 0:
+            ax.legend(fontsize=7, loc="best", markerscale=1.5)
+
+    for col, cluster_id in enumerate(range(min(3, len(ANOMALY_TYPES)))):
+        ax = fig.add_subplot(gs[1, col])
+        idx = np.where(km_labels == cluster_id)[0]
+        if len(idx) == 0:
+            ax.set_visible(False)
+            continue
+        sample_idx = np.random.choice(idx, size=min(6, len(idx)), replace=False)
+        for si in sample_idx:
+            ax.plot(all_windows_raw[si], alpha=0.5, linewidth=0.8)
+        ax.set_title(f"KMeans cluster {cluster_id} — example windows", fontsize=10)
+        ax.set_xlabel("Sample"); ax.set_ylabel("Amplitude")
+
+    for col, cluster_id in enumerate(range(3, min(6, len(ANOMALY_TYPES)))):
+        ax = fig.add_subplot(gs[2, col])
+        idx = np.where(km_labels == cluster_id)[0]
+        if len(idx) == 0:
+            ax.set_visible(False)
+            continue
+        sample_idx = np.random.choice(idx, size=min(6, len(idx)), replace=False)
+        for si in sample_idx:
+            ax.plot(all_windows_raw[si], alpha=0.5, linewidth=0.8)
+        ax.set_title(f"KMeans cluster {cluster_id} — example windows", fontsize=10)
+        ax.set_xlabel("Sample"); ax.set_ylabel("Amplitude")
+
+    plt.savefig("clustering_results.png", dpi=150, bbox_inches="tight")
+    print("\nFigure saved → clustering_results.png")
+    plt.show()
+
+    # ─────────────────────────────────────────────
+    # 6. CLUSTER COMPOSITION TABLE
+    # ─────────────────────────────────────────────
+    print("\n── KMeans cluster composition (rows=cluster, cols=true type) ──")
+    header = f"{'Cluster':>8}" + "".join(f"{n[:10]:>14}" for n in ANOMALY_TYPES)
+    print(header)
+    for cl in sorted(set(km_labels)):
+        mask = km_labels == cl
+        row = f"{cl:>8}"
+        for i in range(len(ANOMALY_TYPES)):
+            row += f"{(all_true_labels[mask] == i).sum():>14}"
+        print(row)
+
+    print("\n── DBSCAN cluster composition ──")
+    header = f"{'Cluster':>8}" + "".join(f"{n[:10]:>14}" for n in ANOMALY_TYPES)
+    print(header)
+    for cl in sorted(set(db_labels)):
+        mask = db_labels == cl
+        row = f"{cl:>8}" if cl != -1 else f"{'noise':>8}"
+        for i in range(len(ANOMALY_TYPES)):
+            row += f"{(all_true_labels[mask] == i).sum():>14}"
+        print(row)
