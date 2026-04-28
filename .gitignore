@@ -10,6 +10,6 @@ wheels/
 # Virtual environments
 .venv
 .claude
-.scratch
+# .scratch
 graphify-out/
 out/
